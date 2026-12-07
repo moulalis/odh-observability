@@ -20,6 +20,7 @@ import (
 	"context"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -79,6 +80,15 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 		if !ok {
 			t.Fatalf("PrometheusRule rules have unexpected type %T", group["rules"])
 		}
+		wantInferenceExpr := strings.Join([]string{
+			`accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}`,
+			`* on(namespace,pod) group_left(llm_isvc_name)`,
+			`(`,
+			`accelerator_vllm_inference_identity`,
+			`unless on(namespace,pod)`,
+			`(accelerator_vllm_inference_identity_count > 1)`,
+			`)`,
+		}, " ")
 		wantRules := []struct {
 			record string
 			expr   string
@@ -87,6 +97,24 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			{record: "accelerator_memory_used_bytes", expr: `DCGM_FI_DEV_FB_USED * 1024 * 1024`},
 			{record: "accelerator_temperature_celsius", expr: `DCGM_FI_DEV_GPU_TEMP`},
 			{record: "accelerator_power_usage_watts", expr: `DCGM_FI_DEV_POWER_USAGE`},
+			{record: "accelerator_gpu_xid_errors", expr: `DCGM_FI_DEV_XID_ERRORS or DCGM_FI_DEV_XID_ERROR`},
+			{record: "accelerator_gpu_ecc_sbe_volatile_total", expr: `DCGM_FI_DEV_ECC_SBE_VOL_TOTAL`},
+			{record: "accelerator_gpu_ecc_dbe_volatile_total", expr: `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL`},
+			{record: "accelerator_gpu_clock_throttle_reasons", expr: `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS or DCGM_FI_DEV_CLOCKS_EVENT_REASONS`},
+			{record: "accelerator_gpu_clock_throttle_reason", expr: strings.Join([]string{
+				`label_replace((accelerator_gpu_clock_throttle_reasons % 2) > 0, "reason", "gpu_idle", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 2) % 2) > 0, "reason", "clocks_setting", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 4) % 2) > 0, "reason", "sw_power_cap", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 8) % 2) > 0, "reason", "hw_slowdown", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 16) % 2) > 0, "reason", "sync_boost", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 32) % 2) > 0, "reason", "sw_thermal", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 64) % 2) > 0, "reason", "hw_thermal", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 128) % 2) > 0, "reason", "hw_power_brake", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 256) % 2) > 0, "reason", "display_clocks", "", "")`,
+			}, " ")},
+			{record: "accelerator_vllm_inference_identity", expr: `(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)`},
+			{record: "accelerator_vllm_inference_identity_count", expr: `count by(namespace,pod) (accelerator_vllm_inference_identity)`},
+			{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
 		}
 		if len(rules) != len(wantRules) {
 			t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))
@@ -737,6 +765,25 @@ func TestThanosQuerierProxyTemplateContract(t *testing.T) {
 		}
 	}
 
+	adminConfig, found, err := unstructured.NestedString(configMap.Object, "data", "kube-rbac-proxy-admin.yaml")
+	if err != nil || !found {
+		t.Fatalf("Thanos proxy cluster-wide authorization config is missing: found=%t error=%v", found, err)
+	}
+	for _, expected := range []string{
+		"apiGroup: monitoring.coreos.com",
+		"resource: prometheuses",
+		"subresource: api",
+		"name: k8s",
+		"verb: get",
+	} {
+		if !strings.Contains(adminConfig, expected) {
+			t.Errorf("Thanos proxy cluster-wide config must contain %q, got %q", expected, adminConfig)
+		}
+	}
+	if strings.Contains(adminConfig, "byQueryParameter") {
+		t.Errorf("cluster-wide config must not rewrite a namespace, got %q", adminConfig)
+	}
+
 	deployment := findRenderedResource(t, resources, "Deployment", "data-science-thanos-querier-proxy")
 	serviceAccount, found, err := unstructured.NestedString(
 		deployment.Object, "spec", "template", "spec", "serviceAccountName",
@@ -745,9 +792,10 @@ func TestThanosQuerierProxyTemplateContract(t *testing.T) {
 		t.Fatalf("Thanos proxy must use its service account: found=%t value=%q error=%v", found, serviceAccount, err)
 	}
 	containers := nestedSliceAt(t, deployment, "spec", "template", "spec", "containers")
-	if len(containers) != 3 {
-		t.Fatalf("Thanos proxy must have kube-rbac-proxy, method-gate and prom-label-proxy containers, got %d", len(containers))
+	if len(containers) != 5 {
+		t.Fatalf("Thanos proxy must have the scoped and cluster-wide proxy/method-gate pairs plus prom-label-proxy, got %d", len(containers))
 	}
+	assertContainerPortNamesAreValid(t, containers)
 	assertContainerArgs(t, findContainer(t, containers, "kube-rbac-proxy"),
 		"--secure-listen-address=0.0.0.0:8443",
 		"--upstream=http://127.0.0.1:9092/",
@@ -773,10 +821,54 @@ func TestThanosQuerierProxyTemplateContract(t *testing.T) {
 		"--upstream=http://127.0.0.1:9091",
 		"--allow-form-post",
 	)
+	assertContainerArgs(t, findContainer(t, containers, "method-gate-admin"),
+		"--listen=127.0.0.1:9093",
+		"--upstream=http://thanos-querier-data-science-thanos-querier."+testMonitoringNamespace+".svc.cluster.local:10902",
+		"--allow-form-post",
+	)
+	assertContainerArgs(t, findContainer(t, containers, "kube-rbac-proxy-admin"),
+		"--secure-listen-address=0.0.0.0:8444",
+		"--upstream=http://127.0.0.1:9093/",
+		"--config-file=/etc/kube-rbac-proxy/kube-rbac-proxy-admin.yaml",
+		"--tls-cert-file=/etc/tls/private/tls.crt",
+		"--tls-private-key-file=/etc/tls/private/tls.key",
+		"--tls-min-version="+proxyTLSVersion12,
+	)
 	service := findRenderedResource(t, resources, "Service", "data-science-thanos-querier-proxy")
 	ports := nestedSlice(t, service, "spec", "ports")
-	if len(ports) != 1 || asMap(t, ports[0])["port"] != int64(8443) || asMap(t, ports[0])["targetPort"] != "https" {
-		t.Fatalf("Thanos proxy Service must expose HTTPS port 8443: %#v", ports)
+	if len(ports) != 2 ||
+		asMap(t, ports[0])["port"] != int64(8443) || asMap(t, ports[0])["targetPort"] != "https" ||
+		asMap(t, ports[1])["port"] != int64(8444) || asMap(t, ports[1])["targetPort"] != "https-admin" {
+		t.Fatalf("Thanos proxy Service must expose HTTPS 8443 (scoped) and 8444 (cluster-wide): %#v", ports)
+	}
+}
+
+func TestThanosQuerierClusterWideLaneRequiresExplicitMetricsAccess(t *testing.T) {
+	resources := renderObservabilityTemplate(t, ThanosQuerierProxyTemplate, proxyTemplateData())
+	configMap := findRenderedResource(t, resources, "ConfigMap", "data-science-thanos-querier-proxy-config")
+	adminConfig, found, err := unstructured.NestedString(configMap.Object, "data", "kube-rbac-proxy-admin.yaml")
+	if err != nil || !found {
+		t.Fatalf("Thanos proxy cluster-wide authorization config is missing: found=%t error=%v", found, err)
+	}
+
+	// A caller allowed to read node metrics must not thereby gain arbitrary
+	// Data Science PromQL access. The lane requires the explicit OpenShift
+	// cluster-metrics permission granted by cluster-monitoring-view.
+	for _, forbidden := range []string{"apiGroup: metrics.k8s.io", "resource: nodes"} {
+		if strings.Contains(adminConfig, forbidden) {
+			t.Fatalf("cluster-wide lane must not authorize node-metrics-only callers with %q:\n%s", forbidden, adminConfig)
+		}
+	}
+	for _, required := range []string{
+		"apiGroup: monitoring.coreos.com",
+		"resource: prometheuses",
+		"subresource: api",
+		"name: k8s",
+		"verb: get",
+	} {
+		if !strings.Contains(adminConfig, required) {
+			t.Fatalf("cluster-wide lane must require explicit metrics access %q:\n%s", required, adminConfig)
+		}
 	}
 }
 
@@ -789,8 +881,8 @@ func TestThanosQuerierProxyNetworkPolicyTemplateContract(t *testing.T) {
 		t.Fatalf("Thanos proxy NetworkPolicy must select the proxy pods: found=%t value=%q error=%v", found, selector, err)
 	}
 	ingress := nestedSlice(t, policy, "spec", "ingress")
-	if len(ingress) != 2 {
-		t.Fatalf("Thanos proxy NetworkPolicy must have gateway and Perses ingress rules, got %d", len(ingress))
+	if len(ingress) != 3 {
+		t.Fatalf("Thanos proxy NetworkPolicy must have gateway and both Perses ingress rules, got %d", len(ingress))
 	}
 
 	gatewayRule := asMap(t, ingress[0])
@@ -831,6 +923,20 @@ func TestThanosQuerierProxyNetworkPolicyTemplateContract(t *testing.T) {
 	persesPorts, ok := persesRule["ports"].([]any)
 	if !ok || len(persesPorts) != 1 || asMap(t, persesPorts[0])["port"] != int64(8443) {
 		t.Fatalf("Thanos proxy NetworkPolicy Perses rule must allow HTTPS 8443: %#v", persesRule["ports"])
+	}
+
+	adminRule := asMap(t, ingress[2])
+	adminFrom, ok := adminRule["from"].([]any)
+	if !ok || len(adminFrom) != 1 {
+		t.Fatalf("Thanos proxy NetworkPolicy cluster-wide rule must have one ingress source, got %#v", adminRule["from"])
+	}
+	adminSelector, found, err := unstructured.NestedStringMap(asMap(t, asMap(t, adminFrom[0])["podSelector"]), "matchLabels")
+	if err != nil || !found || !reflect.DeepEqual(adminSelector, wantPerses) {
+		t.Fatalf("cluster-wide lane must be reachable from Perses only: got %#v, error=%v", adminSelector, err)
+	}
+	adminPorts, ok := adminRule["ports"].([]any)
+	if !ok || len(adminPorts) != 1 || asMap(t, adminPorts[0])["port"] != int64(8444) {
+		t.Fatalf("Thanos proxy NetworkPolicy must allow Perses on the cluster-wide port 8444: %#v", adminRule["ports"])
 	}
 }
 
@@ -1299,6 +1405,7 @@ func TestLokiStackTemplatesCarryComponentLabel(t *testing.T) {
 		LokiStackTemplate:                           componentLokiLogs,
 		LokiStackNetworkPolicyTemplate:              componentLokiLogs,
 		LokiStackGatewayNetworkPolicyTemplate:       componentLokiLogs,
+		LokiApplicationLogsRBACTemplate:             componentLokiLogs,
 		ClusterLogForwarderTemplate:                 componentLokiLogs,
 		ClusterLogForwarderRBACTemplate:             componentLokiLogs,
 		ClusterLogForwarderNetworkPolicyTemplate:    componentLokiLogs,
@@ -1318,6 +1425,49 @@ func TestLokiStackTemplatesCarryComponentLabel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLokiApplicationLogsRBACTemplateContract(t *testing.T) {
+	t.Parallel()
+
+	resources := renderObservabilityTemplate(t, LokiApplicationLogsRBACTemplate, map[string]any{})
+	role := findRenderedResource(t, resources, "ClusterRole", "data-science-application-logs-view")
+
+	labels := role.GetLabels()
+	for _, key := range []string{
+		"rbac.authorization.k8s.io/aggregate-to-admin",
+		"rbac.authorization.k8s.io/aggregate-to-edit",
+		"rbac.authorization.k8s.io/aggregate-to-view",
+	} {
+		if labels[key] != "true" {
+			t.Errorf("ClusterRole must set %s=true so project roles gain Loki application-tenant access, got %q", key, labels[key])
+		}
+	}
+	if labels[componentLabel] != componentLokiLogs {
+		t.Errorf("ClusterRole component label: want %s, got %q", componentLokiLogs, labels[componentLabel])
+	}
+
+	rules, found, err := unstructured.NestedSlice(role.Object, "rules")
+	if err != nil || !found || len(rules) != 1 {
+		t.Fatalf("ClusterRole must have exactly one rule: found=%t len=%d err=%v", found, len(rules), err)
+	}
+	rule, ok := rules[0].(map[string]any)
+	if !ok {
+		t.Fatalf("ClusterRole rule has unexpected type %T", rules[0])
+	}
+	apiGroups, _, _ := unstructured.NestedStringSlice(rule, "apiGroups")
+	resourcesList, _, _ := unstructured.NestedStringSlice(rule, "resources")
+	resourceNames, _, _ := unstructured.NestedStringSlice(rule, "resourceNames")
+	verbs, _, _ := unstructured.NestedStringSlice(rule, "verbs")
+	if !reflect.DeepEqual(apiGroups, []string{"loki.grafana.com"}) ||
+		!reflect.DeepEqual(resourcesList, []string{"application"}) ||
+		!reflect.DeepEqual(resourceNames, []string{"logs"}) ||
+		!reflect.DeepEqual(verbs, []string{"get"}) {
+		t.Fatalf("ClusterRole rule must grant get on application.loki.grafana.com/logs, got %#v", rule)
+	}
+	if name := role.GetName(); name != "data-science-application-logs-view" {
+		t.Fatalf("unexpected ClusterRole name %q", name)
 	}
 }
 
@@ -1808,6 +1958,7 @@ func TestDeployPersesPrometheusIntegrationSelectsDatasourceTemplates(t *testing.
 			wantPersesDatasources := []string{
 				PersesDatasourceClusterPrometheusTemplate,
 				PersesDatasourceClusterPrometheusTenancyTemplate,
+				PersesDatasourceDataScienceClusterTemplate,
 				PersesDatasourcePrometheusTemplate,
 			}
 			assertTemplatePaths(t, sources, wantPersesDatasources)
@@ -2087,6 +2238,36 @@ func findContainer(t *testing.T, containers []any, name string) map[string]any {
 	}
 	t.Fatalf("container %q was not rendered", name)
 	return nil
+}
+
+// assertContainerPortNamesAreValid enforces the API server's IANA_SVC_NAME cap
+// on container port names. Nothing in the Go types or the renderer catches it,
+// and because each Deployment is applied as one object a single over-long name
+// rejects the whole apply, which leaves the controller reconcile-erroring rather
+// than reporting one bad field.
+func assertContainerPortNamesAreValid(t *testing.T, containers []any) {
+	t.Helper()
+	ianaServiceName := regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	for _, rawContainer := range containers {
+		container := asMap(t, rawContainer)
+		ports, _, err := unstructured.NestedSlice(container, "ports")
+		if err != nil {
+			t.Fatalf("container %q ports: %v", container["name"], err)
+		}
+		for _, rawPort := range ports {
+			name, _ := asMap(t, rawPort)["name"].(string)
+			if name == "" {
+				continue
+			}
+			if len(name) > 15 {
+				t.Errorf("container %q port name %q is %d characters; the API server caps it at 15",
+					container["name"], name, len(name))
+			}
+			if !ianaServiceName.MatchString(name) {
+				t.Errorf("container %q port name %q is not a valid IANA service name", container["name"], name)
+			}
+		}
+	}
 }
 
 func assertContainerArgs(t *testing.T, container map[string]any, expected ...string) {
